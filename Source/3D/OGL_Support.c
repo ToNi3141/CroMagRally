@@ -91,6 +91,12 @@ static float		gGammaRampF[256];
 
 int			gNumTexturesAllocated = 0;
 
+// Texture scale level: 1 = no scaling, 2 = 2x, 3 = 4x, 4 = 8x, etc.
+// RIXGL's 256x256 texture limit requires the default level 3 for the game's
+// largest 1024x1024 textures.
+static int	gTextureScaleLog = 2;
+static int	gMaxTextureSize = 256;
+
 
 
 /******************** OGL BOOT *****************/
@@ -130,12 +136,34 @@ void OGL_Boot(void)
 		/* GET OPENGL CAPABILITIES */
 		/***************************/
 
-		/* SEE IF SUPPORT 1024x1024 TEXTURES */
+		/* DETERMINE TEXTURE SCALE */
+		//
+		// Textures are reduced by the same relative factor so that their sizes
+		// remain consistent with one another. The default factor is 2^(3-1) = 4.
 
-	GLint maxTexSize;
-	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
-	if (maxTexSize < 1024)
-		DoFatalAlert("Your video card cannot do 1024x1024 textures, so it is below the game's minimum system requirements.");
+	const char* envTextureScale = SDL_getenv("CMR_TEXTURE_SCALE");
+	if (envTextureScale != NULL)
+		gTextureScaleLog = atoi(envTextureScale);
+
+	if (gTextureScaleLog < 1)
+		gTextureScaleLog = 1;
+	if (gTextureScaleLog > 31)
+		gTextureScaleLog = 31;
+
+	GLint reportedMaxTextureSize = 0;
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &reportedMaxTextureSize);
+	if (reportedMaxTextureSize > 0)
+		gMaxTextureSize = reportedMaxTextureSize;
+
+	const char* envMaxTextureSize = SDL_getenv("CMR_MAX_TEXTURE_SIZE");
+	if (envMaxTextureSize != NULL)
+		gMaxTextureSize = atoi(envMaxTextureSize);
+
+	if (gMaxTextureSize < 1)
+		gMaxTextureSize = 256;
+
+	printf("Texture scale: 1/%d (CMR_TEXTURE_SCALE=%d), max texture: %d\n",
+			1 << (gTextureScaleLog - 1), gTextureScaleLog, gMaxTextureSize);
 }
 
 
@@ -913,6 +941,165 @@ static void OGL_FixTextureGamma(uint8_t* imageMemory, int width, int height, GLi
 }
 
 
+/***************** TEXTURE FORMAT BYTES-PER-PIXEL ****************/
+//
+// Returns the number of bytes each pixel occupies for the given
+// (srcFormat, dataType) combination, or 0 if unknown.
+//
+
+static int OGL_TextureBytesPerPixel(GLint srcFormat, GLint dataType)
+{
+	switch (dataType)
+	{
+		case GL_UNSIGNED_BYTE:
+			switch (srcFormat)
+			{
+				case GL_RGBA:
+				case GL_BGRA:
+					return 4;
+				case GL_RGB:
+				case GL_BGR:
+					return 3;
+				case GL_LUMINANCE_ALPHA:
+					return 2;
+				case GL_LUMINANCE:
+				case GL_ALPHA:
+					return 1;
+				default:
+					return 0;
+			}
+
+		case GL_UNSIGNED_SHORT_1_5_5_5_REV:
+		case GL_UNSIGNED_SHORT_5_5_5_1:
+		case GL_UNSIGNED_SHORT_5_6_5:
+		case GL_UNSIGNED_SHORT_5_6_5_REV:
+		case GL_UNSIGNED_SHORT_4_4_4_4:
+		case GL_UNSIGNED_SHORT_4_4_4_4_REV:
+			return 2;
+
+		default:
+			return 0;
+	}
+}
+
+
+/***************** DOWNSCALE TEXTURE ****************************/
+//
+// Shrinks both dimensions by the same power-of-two factor. Because the game
+// uses normalized texture coordinates, downscaling the pixel data is
+// transparent to the rest of the engine.
+//
+// Returns a newly malloc'd buffer (caller must free) and updates *outWidth /
+// *outHeight, or NULL if no downscaling was performed / possible.
+//
+
+static void* OGL_DownscaleTexture(
+		const void* src, int width, int height,
+		GLint srcFormat, GLint dataType, int textureScaleLog,
+		int* outWidth, int* outHeight)
+{
+	int bpp = OGL_TextureBytesPerPixel(srcFormat, dataType);
+	if (bpp == 0)
+	{
+		printf("OGL_DownscaleTexture: unsupported format $%x/$%x, leaving %dx%d as-is\n",
+				srcFormat, dataType, width, height);
+		return NULL;										// can't safely resample
+	}
+
+			/* COMPUTE NEW DIMENSIONS (PRESERVE ASPECT RATIO) */
+
+	int scale = 1 << (textureScaleLog - 1);
+	int newW = width / scale;
+	int newH = height / scale;
+	if (newW < 1) newW = 1;
+	if (newH < 1) newH = 1;
+
+			/* CLAMP THE RELATIVE RESULT TO THE LARGEST SUPPORTED POT */
+
+	int maxPOT = 1;
+	while ((maxPOT << 1) <= gMaxTextureSize) maxPOT <<= 1;
+
+	if (newW > maxPOT || newH > maxPOT)
+	{
+		float limitScale = (float) maxPOT /
+				(float) (newW > newH ? newW : newH);
+		newW = (int) (newW * limitScale);
+		newH = (int) (newH * limitScale);
+		if (newW < 1) newW = 1;
+		if (newH < 1) newH = 1;
+	}
+
+			/* ROUND TO POWER-OF-TWO DIMENSIONS */
+			// The rounding is intentionally baked into the resampled pixels.
+			// For example, 640x480 at scale level 2 becomes 256x192 after
+			// the max-size clamp, then is resampled directly to 256x256.
+	int textureW = 1;
+	int textureH = 1;
+	while (textureW < newW) textureW <<= 1;
+	while (textureH < newH) textureH <<= 1;
+
+	void* dst = malloc((size_t) textureW * textureH * bpp);
+	if (!dst)
+		return NULL;
+
+	const uint8_t* srcBytes = (const uint8_t*) src;
+	uint8_t* dstBytes = (uint8_t*) dst;
+
+	Boolean canAverage = (dataType == GL_UNSIGNED_BYTE);
+
+	for (int dy = 0; dy < textureH; dy++)
+	{
+		int sy0 = (int) ((int64_t) dy * height / textureH);
+		int sy1 = (int) ((int64_t) (dy + 1) * height / textureH);
+		if (sy1 <= sy0) sy1 = sy0 + 1;
+
+		for (int dx = 0; dx < textureW; dx++)
+		{
+			int sx0 = (int) ((int64_t) dx * width / textureW);
+			int sx1 = (int) ((int64_t) (dx + 1) * width / textureW);
+			if (sx1 <= sx0) sx1 = sx0 + 1;
+
+			uint8_t* outPixel = dstBytes + ((size_t) dy * textureW + dx) * bpp;
+
+			if (canAverage)
+			{
+						/* BOX-FILTER AVERAGE OVER SOURCE REGION */
+
+				uint32_t accum[4] = {0, 0, 0, 0};
+				uint32_t count = 0;
+
+				for (int sy = sy0; sy < sy1; sy++)
+				{
+					const uint8_t* srcRow = srcBytes + ((size_t) sy * width + sx0) * bpp;
+					for (int sx = sx0; sx < sx1; sx++)
+					{
+						for (int c = 0; c < bpp; c++)
+							accum[c] += srcRow[c];
+						srcRow += bpp;
+						count++;
+					}
+				}
+
+				for (int c = 0; c < bpp; c++)
+					outPixel[c] = (uint8_t) (accum[c] / count);
+			}
+			else
+			{
+						/* NEAREST-NEIGHBOR (PACKED FORMATS) */
+
+				const uint8_t* srcPixel = srcBytes + ((size_t) sy0 * width + sx0) * bpp;
+				for (int c = 0; c < bpp; c++)
+					outPixel[c] = srcPixel[c];
+			}
+		}
+	}
+
+	*outWidth = textureW;
+	*outHeight = textureH;
+	return dst;
+}
+
+
 /***************** OGL TEXTUREMAP LOAD **************************/
 
 GLuint OGL_TextureMap_Load(void *imageMemory, int width, int height,
@@ -944,15 +1131,45 @@ GLuint	textureName;
 		OGL_FixTextureGamma(imageMemory, width, height, srcFormat, dataType);
 	}
 
+	/* DOWNSCALE BY THE CONFIGURED RELATIVE FACTOR */
+
+	void* uploadMemory = imageMemory;
+	int uploadWidth = width;
+	int uploadHeight = height;
+	void* scaledMemory = OGL_DownscaleTexture(
+			imageMemory, width, height, srcFormat, dataType,
+			gTextureScaleLog, &uploadWidth, &uploadHeight);
+	if (scaledMemory != NULL)
+	{
+		uploadMemory = scaledMemory;
+	}
+
+	// Set this before the upload. Previously it was only set after the texture
+	// was uploaded by OGL_Texture_SetOpenGLTexture().
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+	printf("Texture upload: %dx%d -> %dx%d, format=0x%x/0x%x\n",
+			width, height, uploadWidth, uploadHeight, srcFormat, dataType);
+
+	// Do not report an error left over from an earlier GL operation as an upload
+	// failure. RIXGL is particularly strict about stale GL error state.
+	while (glGetError() != GL_NO_ERROR)
+		;
+
 	glTexImage2D(GL_TEXTURE_2D,
 				0,										// mipmap level
 				destFormat,								// format in OpenGL
-				width,									// width in pixels
-				height,									// height in pixels
+				uploadWidth,							// width in pixels
+				uploadHeight,							// height in pixels
 				0,										// border
 				srcFormat,								// what my format is
 				dataType,								// size of each r,g,b
-				imageMemory);							// pointer to the actual texture pixels
+				uploadMemory);							// pointer to the actual texture pixels
+
+	if (scaledMemory != NULL)
+	{
+		free(scaledMemory);
+	}
 
 
 			/* SEE IF RAN OUT OF MEMORY WHILE COPYING TO OPENGL */

@@ -27,6 +27,21 @@ Some of the new features include:
 
 I haven’t had time to restore NetSprockets multiplayer from the OS 9 version yet, but that may come in a later release.
 
+## Build and run on Zynq
+
+With the PetaLinux 2022.2 toolchain and sysroots installed, configure and compile the game with:
+
+	cmake --preset zynq-release
+	cmake --build --preset zynq-release
+
+Copy `build_zynq/CroMagRally` and the `Data` directory to the Zynq target. Start the game from the directory containing `Data`:
+
+	DISPLAY=:0 ./CroMagRally
+
+## Zynq texture support
+
+The code includes support for GPUs with a 256×256 maximum texture size. Textures are scaled during loading and converted to power-of-two dimensions; the scale can be configured with `CMR_TEXTURE_SCALE`.
+
 ### More documentation
 
 - [BUILD](BUILD.md) – How to build the game from source

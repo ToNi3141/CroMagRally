@@ -1,0 +1,44 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "native-release",
+      "displayName": "Native Linux Release",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build_native",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "zynq-release",
+      "displayName": "Zynq/PetaLinux Release",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build_zynq",
+      "toolchainFile": "${sourceDir}/toolchains/toolchain_zynq.cmake",
+      "environment": {
+        "SYSROOTS": "/opt/petalinux/2022.2/sysroots"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "native-release",
+      "configurePreset": "native-release",
+      "jobs": 16
+    },
+    {
+      "name": "zynq-release",
+      "configurePreset": "zynq-release",
+      "jobs": 16
+    }
+  ]
+}
